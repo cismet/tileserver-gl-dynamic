@@ -1,0 +1,24 @@
+version: '3'
+
+services:
+  tileserver-gl:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cismet/tileserver-gl:local
+    entrypoint:
+      - bash
+      - -c
+      - 'rm -f /tmp/.X99-lock; export DISPLAY=:99; Xvfb :99 -nolisten unix & exec node --watch /usr/src/app/ "$@"'
+      - --
+    command: ["--bind", "0.0.0.0"]
+    network_mode: bridge
+    ports:
+      - "15432:8080"
+    volumes:
+      - ./tgl-conf:/data
+      - ./src:/usr/src/app/src
+      - ./public:/usr/src/app/public
+    environment:
+      NODE_ENV: production
+    restart: unless-stopped
