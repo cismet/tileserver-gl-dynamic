@@ -239,3 +239,60 @@ describe('Static Image Visual Regression Tests', function () {
     });
   });
 });
+
+describe('Inline-style POST (@inline)', function () {
+  this.timeout(10000);
+
+  // Minimal hermetic MapLibre style: background only, no external sources,
+  // so the test does not depend on the network.
+  const minimalStyle = {
+    version: 8,
+    sources: {},
+    layers: [
+      {
+        id: 'bg',
+        type: 'background',
+        paint: { 'background-color': '#ff00ff' },
+      },
+    ],
+  };
+
+  const inlineUrl =
+    '/styles/@inline/static/raw/8.5,47.35,8.6,47.4/400x300.png';
+
+  it('renders a 200 PNG when the body contains a valid style', function (done) {
+    supertest(global.app)
+      .post(inlineUrl)
+      .send({ style: minimalStyle })
+      .expect(200)
+      .expect('Content-Type', /image\/png/)
+      .end((err, res) => {
+        if (err) return done(err);
+        expect(res.body).to.be.instanceOf(Buffer);
+        expect(res.body.length).to.be.greaterThan(0);
+        // PNG magic number
+        expect(res.body.slice(0, 8).toString('hex')).to.equal(
+          '89504e470d0a1a0a',
+        );
+        done();
+      });
+  });
+
+  it('returns 400 when the POST body has no "style" field', function (done) {
+    supertest(global.app)
+      .post(inlineUrl)
+      .send({})
+      .expect(400, done);
+  });
+
+  it('returns 400 when the style lacks "version" or "sources"', function (done) {
+    supertest(global.app)
+      .post(inlineUrl)
+      .send({ style: { layers: [] } })
+      .expect(400, done);
+  });
+
+  it('returns 405 when the @inline route is hit with GET', function (done) {
+    supertest(global.app).get(inlineUrl).expect(405, done);
+  });
+});
