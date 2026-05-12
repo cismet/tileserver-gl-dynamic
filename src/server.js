@@ -57,11 +57,6 @@ async function start(opts) {
 
   app.enable('trust proxy');
 
-  app.use((req, res, next) => {
-    console.log(`[SMOKE TEST] ${req.method} ${req.originalUrl}`);
-    next();
-  });
-
   if (process.env.NODE_ENV !== 'test') {
     const defaultLogFormat =
       process.env.NODE_ENV === 'production' ? 'tiny' : 'dev';

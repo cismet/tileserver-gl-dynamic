@@ -160,6 +160,7 @@ const ALLOW_STATIC_PARAMS = new Set([
   'linejoin',
   'border',
   'borderwidth',
+  'style',
 ]);
 
 /**
@@ -179,6 +180,20 @@ export function getSecureMergedParams(query, body) {
 
     for (const [key, value] of Object.entries(source)) {
       if (!ALLOW_STATIC_PARAMS.has(key)) {
+        continue;
+      }
+
+      // 'style' is the only allowed nested-object parameter: the inline
+      // MapLibre style for @inline POST routes. Last write wins, no array
+      // accumulation.
+      if (key === 'style') {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) {
+          throw new Error(
+            `Invalid value type for key "style": must be an object.`,
+          );
+        }
+        // eslint-disable-next-line security/detect-object-injection -- result is a null-prototype object; key is from validated source
+        result[key] = value;
         continue;
       }
 
@@ -206,6 +221,106 @@ export function getSecureMergedParams(query, body) {
   accumulate(query);
   accumulate(body);
   return result;
+}
+
+/**
+ * Builds a throwaway MapLibre Native renderer for an inline style.
+ * Phase 1: only http(s) sources/sprites/glyphs are supported. Other protocols
+ * (mbtiles/pmtiles/sprites/fonts/file) return an empty response so MapLibre
+ * skips them rather than crashing.
+ * @param {object} styleJSON Full MapLibre style JSON.
+ * @param {number} scale Pixel ratio (1, 2, ...).
+ * @returns {object} mlgl.Map renderer with the style already loaded.
+ */
+function createInlineRenderer(styleJSON, scale) {
+  const renderer = new mlgl.Map({
+    mode: 'static',
+    ratio: scale,
+    request: async (req, callback) => {
+      const protocol = req.url.split(':')[0];
+      if (protocol === 'http' || protocol === 'https') {
+        const controller = new AbortController();
+        const timeoutMs = 15000;
+        let timeoutId;
+        try {
+          timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+          const response = await fetch(req.url, { signal: controller.signal });
+          clearTimeout(timeoutId);
+          if (response.status === 204 || !response.ok) {
+            callback();
+            return;
+          }
+          const data = Buffer.from(await response.arrayBuffer());
+          const parsed = { data };
+          const lm = response.headers.get('last-modified');
+          if (lm) parsed.modified = new Date(lm);
+          const exp = response.headers.get('expires');
+          if (exp) parsed.expires = new Date(exp);
+          const etag = response.headers.get('etag');
+          if (etag) parsed.etag = etag;
+          callback(null, parsed);
+        } catch (error) {
+          console.error(
+            `[inline-style] fetch failed ${req.url}:`,
+            error.message || error,
+          );
+          callback();
+        }
+      } else {
+        console.warn(
+          `[inline-style] unsupported protocol "${protocol}" for ${req.url}`,
+        );
+        callback();
+      }
+    },
+  });
+  renderer.load(styleJSON);
+  return renderer;
+}
+
+/**
+ * Wraps a throwaway inline renderer in an item-shaped object that the
+ * existing respondImage() pipeline can consume. The fake "pool" hands out
+ * the single renderer and destroys it on release so resources are freed
+ * after each request.
+ * @param {object} renderer MapLibre Native renderer.
+ * @param {number} scale Pixel ratio the renderer was built for.
+ * @returns {object} Synthetic item shaped like repo[id].
+ */
+function makeInlineItem(renderer, scale) {
+  let released = false;
+  const destroy = () => {
+    if (released) return;
+    released = true;
+    try {
+      renderer.release();
+    } catch (e) {
+      console.error('[inline-style] renderer release failed:', e);
+    }
+  };
+  const fakePool = {
+    acquire(cb) {
+      cb(null, renderer);
+    },
+    release() {
+      destroy();
+    },
+    removeBadObject() {
+      destroy();
+    },
+  };
+  return {
+    dataProjWGStoInternalWGS: null,
+    lastModified: new Date().toUTCString(),
+    watermark: null,
+    staticAttributionText: null,
+    map: {
+      // eslint-disable-next-line security/detect-object-injection -- scale is validated by allowedScales
+      renderersStatic: { [scale]: fakePool },
+      // eslint-disable-next-line security/detect-object-injection -- scale is validated by allowedScales
+      renderers: { [scale]: fakePool },
+    },
+  };
 }
 
 /**
@@ -941,8 +1056,37 @@ async function handleStaticRequest(
     scale: scaleParam,
     format,
   } = req.params;
-  // eslint-disable-next-line security/detect-object-injection -- id is route parameter, validated by Express
-  const item = repo[id];
+
+  let item;
+  if (id === '@inline') {
+    // Inline-style POST: style JSON arrives merged into req.query from the
+    // POST body via the express.json + getSecureMergedParams middleware.
+    if (req.method !== 'POST') {
+      return res.status(405).send('@inline requires POST');
+    }
+    const styleJSON = req.query.style;
+    if (
+      !styleJSON ||
+      typeof styleJSON !== 'object' ||
+      Array.isArray(styleJSON)
+    ) {
+      return res.status(400).send('POST body must contain a "style" object');
+    }
+    if (!styleJSON.version || !styleJSON.sources) {
+      return res
+        .status(400)
+        .send('Invalid style: missing "version" or "sources"');
+    }
+    const inlineScale = allowedScales(scaleParam, maxScaleFactor);
+    if (!inlineScale) {
+      return res.status(400).send('Invalid scale');
+    }
+    const inlineRenderer = createInlineRenderer(styleJSON, inlineScale);
+    item = makeInlineItem(inlineRenderer, inlineScale);
+  } else {
+    // eslint-disable-next-line security/detect-object-injection -- id is route parameter, validated by Express
+    item = repo[id];
+  }
 
   let parsedWidth;
   let parsedHeight;
