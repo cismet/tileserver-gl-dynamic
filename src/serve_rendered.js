@@ -42,6 +42,78 @@ import fsp from 'node:fs/promises';
 import { existsP, gunzipP } from './promises.js';
 import { openMbTilesWrapper } from './mbtiles_wrapper.js';
 import { parse as secureParse } from 'secure-json-parse';
+import axios from 'axios';
+import http from 'node:http';
+import https from 'node:https';
+
+// cismet patch: tileserver-gl 5.x switched remote resource fetching from axios
+// to native fetch/undici, which broke remote sprites/sources under real print
+// load. We use axios over Node's http(s) agent, plus two guards that proved
+// necessary on this deployment (169 remote styles on tiles.cismet.de):
+//
+//  1. BOUNDED CONCURRENCY. At startup every pooled renderer loads its style,
+//     firing thousands of simultaneous sprite/source fetches. Unbounded, this
+//     storms the origin -> "Client network socket disconnected before secure
+//     TLS connection was established", and the failed sprite gets cached so the
+//     style prints without icons. A shared agent with maxSockets caps the
+//     simultaneous connections per origin so the warm-up cannot storm.
+//  2. RETRY. Transient connection errors are retried a few times so a single
+//     blip during warm-up does not permanently poison a renderer's sprite.
+//
+// Both tunable via env without a rebuild:
+//   TILESERVER_REMOTE_MAX_SOCKETS (default 25), TILESERVER_REMOTE_RETRIES (default 3).
+const REMOTE_MAX_SOCKETS =
+  Number(process.env.TILESERVER_REMOTE_MAX_SOCKETS) || 25;
+const REMOTE_RETRIES = Number(process.env.TILESERVER_REMOTE_RETRIES) || 3;
+const remoteAgentOpts = { keepAlive: true, maxSockets: REMOTE_MAX_SOCKETS };
+const remoteHttpAgent = new http.Agent(remoteAgentOpts);
+const remoteHttpsAgent = new https.Agent(remoteAgentOpts);
+
+/**
+ * Fetches a remote URL as a binary buffer via axios, bounded by the shared
+ * agents (maxSockets) and retried on transient connection errors. Non-2xx
+ * responses are returned (not thrown) so callers handle 204/404 themselves.
+ * @param {string} reqUrl Absolute http(s) URL to fetch.
+ * @param {number} timeoutMs Per-attempt timeout in milliseconds.
+ * @returns {Promise<import('axios').AxiosResponse>} The axios response.
+ */
+async function remoteGet(reqUrl, timeoutMs) {
+  let lastError;
+  for (let attempt = 0; attempt <= REMOTE_RETRIES; attempt++) {
+    try {
+      return await axios.get(reqUrl, {
+        responseType: 'arraybuffer',
+        timeout: timeoutMs,
+        // handle non-2xx explicitly in callers instead of throwing
+        validateStatus: () => true,
+        httpAgent: remoteHttpAgent,
+        httpsAgent: remoteHttpsAgent,
+      });
+    } catch (error) {
+      lastError = error;
+      const code = error.code || error.cause?.code;
+      const message = error.message || '';
+      const transient =
+        [
+          'ECONNRESET',
+          'ETIMEDOUT',
+          'ECONNREFUSED',
+          'ECONNABORTED',
+          'EPIPE',
+          'EAI_AGAIN',
+        ].includes(code) ||
+        /socket disconnected|socket hang up|before secure TLS/i.test(message);
+      if (attempt < REMOTE_RETRIES && transient) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, 100 * (attempt + 1)),
+        );
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError;
+}
 
 const FLOAT_PATTERN = '[+-]?(?:\\d+|\\d*\\.\\d+)';
 
@@ -239,24 +311,22 @@ function createInlineRenderer(styleJSON, scale) {
     request: async (req, callback) => {
       const protocol = req.url.split(':')[0];
       if (protocol === 'http' || protocol === 'https') {
-        const controller = new AbortController();
-        const timeoutMs = 15000;
-        let timeoutId;
         try {
-          timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-          const response = await fetch(req.url, { signal: controller.signal });
-          clearTimeout(timeoutId);
-          if (response.status === 204 || !response.ok) {
+          const response = await remoteGet(req.url, 15000);
+          if (
+            response.status === 204 ||
+            response.status < 200 ||
+            response.status >= 300
+          ) {
             callback();
             return;
           }
-          const data = Buffer.from(await response.arrayBuffer());
-          const parsed = { data };
-          const lm = response.headers.get('last-modified');
+          const parsed = { data: Buffer.from(response.data) };
+          const lm = response.headers['last-modified'];
           if (lm) parsed.modified = new Date(lm);
-          const exp = response.headers.get('expires');
+          const exp = response.headers['expires'];
           if (exp) parsed.expires = new Date(exp);
-          const etag = response.headers.get('etag');
+          const etag = response.headers['etag'];
           if (etag) parsed.etag = etag;
           callback(null, parsed);
         } catch (error) {
@@ -1588,16 +1658,14 @@ export const serve_rendered = {
 
               callback(null, response);
             } else if (protocol === 'http' || protocol === 'https') {
-              const controller = new AbortController();
               const timeoutMs = (fetchTimeout && Number(fetchTimeout)) || 15000;
-              let timeoutId;
 
               try {
-                timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-                const response = await fetch(req.url, {
-                  signal: controller.signal,
-                });
-                clearTimeout(timeoutId);
+                // cismet: bounded + retried remote fetch (see remoteGet). Caps
+                // simultaneous connections so the concurrent style warm-up
+                // cannot storm the origin, and retries transient blips so a
+                // failed fetch does not permanently poison the renderer.
+                const response = await remoteGet(req.url, timeoutMs);
 
                 // HTTP 204 No Content means "empty tile" - generate a blank tile
                 if (response.status === 204) {
@@ -1609,7 +1677,7 @@ export const serve_rendered = {
                   return;
                 }
 
-                if (!response.ok) {
+                if (response.status < 200 || response.status >= 300) {
                   if (verbose >= 2) {
                     console.log(
                       'fetchTile HTTP %d on %s, %s',
@@ -1637,28 +1705,28 @@ export const serve_rendered = {
                 }
 
                 const responseHeaders = response.headers;
-                const responseData = await response.arrayBuffer();
                 const parsedResponse = {};
 
-                if (responseHeaders.get('last-modified')) {
+                if (responseHeaders['last-modified']) {
                   parsedResponse.modified = new Date(
-                    responseHeaders.get('last-modified'),
+                    responseHeaders['last-modified'],
                   );
                 }
-                if (responseHeaders.get('expires')) {
-                  parsedResponse.expires = new Date(
-                    responseHeaders.get('expires'),
-                  );
+                if (responseHeaders['expires']) {
+                  parsedResponse.expires = new Date(responseHeaders['expires']);
                 }
-                if (responseHeaders.get('etag')) {
-                  parsedResponse.etag = responseHeaders.get('etag');
+                if (responseHeaders['etag']) {
+                  parsedResponse.etag = responseHeaders['etag'];
                 }
 
-                parsedResponse.data = Buffer.from(responseData);
+                parsedResponse.data = Buffer.from(response.data);
                 callback(null, parsedResponse);
               } catch (error) {
                 // Log DNS failures
-                if (error.cause?.code === 'ENOTFOUND') {
+                if (
+                  error.code === 'ENOTFOUND' ||
+                  error.cause?.code === 'ENOTFOUND'
+                ) {
                   console.error(
                     `DNS RESOLUTION FAILED for ${req.url}. ` +
                       `This domain may be unreachable or misconfigured in your style. ` +
@@ -1666,8 +1734,11 @@ export const serve_rendered = {
                   );
                 }
 
-                // Log timeout
-                if (error.name === 'AbortError') {
+                // Log timeout (axios surfaces ECONNABORTED / ETIMEDOUT)
+                if (
+                  error.code === 'ECONNABORTED' ||
+                  error.code === 'ETIMEDOUT'
+                ) {
                   console.error(
                     `FETCH TIMEOUT for ${req.url}. ` +
                       `The request took longer than ${timeoutMs} ms to complete.`,

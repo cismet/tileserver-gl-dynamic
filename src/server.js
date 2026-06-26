@@ -492,8 +492,8 @@ async function start(opts) {
     return success;
   }
 
-  // Collect style loading promises separately
-  const stylePromises = [];
+  // Collect style loading tasks (deferred so we can throttle how many run at once)
+  const styleTasks = [];
   for (const id of Object.keys(config.styles || {})) {
     // eslint-disable-next-line security/detect-object-injection -- id is from Object.keys of config.styles
     const item = config.styles[id];
@@ -501,13 +501,39 @@ async function start(opts) {
       console.log(`Missing "style" property for ${id}`);
       continue;
     }
-    stylePromises.push(addStyle(id, item, true, true));
+    styleTasks.push(() => addStyle(id, item, true, true));
   }
 
-  // Wait for styles to finish loading, then load data sources
+  // cismet: throttle startup style loading. Vanilla 5.6.0 launches every style's
+  // warm-up at once (Promise.all over all styles), firing thousands of
+  // simultaneous sprite/source fetches that storm remote origins ("Client
+  // network socket disconnected before secure TLS connection was established").
+  // We bound how many styles warm up concurrently, restoring the gradual
+  // loading tileserver 5.0.0 got from its sequential for-loop. Tunable via env
+  // TILESERVER_STYLE_LOAD_CONCURRENCY (default 8).
+  const styleLoadConcurrency =
+    Number(process.env.TILESERVER_STYLE_LOAD_CONCURRENCY) || 8;
+  const loadStylesThrottled = async () => {
+    let nextIndex = 0;
+    const worker = async () => {
+      while (nextIndex < styleTasks.length) {
+        const current = nextIndex;
+        nextIndex += 1;
+        // eslint-disable-next-line security/detect-object-injection -- current is a bounded loop index
+        await styleTasks[current]();
+      }
+    };
+    const workerCount = Math.max(
+      1,
+      Math.min(styleLoadConcurrency, styleTasks.length),
+    );
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  };
+
+  // Wait for styles to finish loading (throttled), then load data sources
   // This ensures data sources added by styles are included
   startupPromises.push(
-    Promise.all(stylePromises).then(() => {
+    loadStylesThrottled().then(() => {
       const dataLoadPromises = [];
       for (const id of Object.keys(data)) {
         // eslint-disable-next-line security/detect-object-injection -- id is from Object.keys of data config
