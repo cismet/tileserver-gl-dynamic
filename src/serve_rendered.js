@@ -769,13 +769,26 @@ async function respondImage(
   }
 
   const tileMargin = Math.max(options.tileMargin || 0, 0);
+  const useStaticPool = !(mode === 'tile' && tileMargin === 0);
   let pool;
-  if (mode === 'tile' && tileMargin === 0) {
+  if (item.alwaysReload && item.styleJSON) {
+    // Force-reload style (config: alwaysReloadStyles): build a throwaway
+    // renderer for this single request so its remote sources (e.g.
+    // updated.features.json) are re-fetched now instead of served from a
+    // long-lived pooled renderer. makeInlineItem's fake pool destroys the
+    // renderer on release/removeBadObject, so it is freed after the render.
+    const renderer = createInlineRenderer(item.styleJSON, scale);
+    const freshItem = makeInlineItem(renderer, scale);
     // eslint-disable-next-line security/detect-object-injection -- scale is validated by allowedScales
-    pool = item.map.renderers[scale];
-  } else {
+    pool = useStaticPool
+      ? freshItem.map.renderersStatic[scale]
+      : freshItem.map.renderers[scale];
+  } else if (useStaticPool) {
     // eslint-disable-next-line security/detect-object-injection -- scale is validated by allowedScales
     pool = item.map.renderersStatic[scale];
+  } else {
+    // eslint-disable-next-line security/detect-object-injection -- scale is validated by allowedScales
+    pool = item.map.renderers[scale];
   }
 
   if (!pool) {
@@ -1531,6 +1544,25 @@ export const serve_rendered = {
     // Global sparse flag for HTTP/remote sources (from config options)
     const globalSparse = options.sparse ?? true;
 
+    // Styles whose id matches options.alwaysReloadStyles (a case-insensitive
+    // regex string) are rendered with a fresh, throwaway renderer per request
+    // (see respondImage). This re-fetches their remote sources (e.g.
+    // updated.features.json) on every render instead of serving them from a
+    // long-lived pooled renderer, so newly added features appear without a
+    // server restart. Intended for fully-remote print/static styles.
+    let alwaysReloadRe = null;
+    if (options.alwaysReloadStyles) {
+      try {
+        alwaysReloadRe = new RegExp(options.alwaysReloadStyles, 'i');
+      } catch (e) {
+        console.error(
+          `[always-reload] invalid options.alwaysReloadStyles regex "${options.alwaysReloadStyles}":`,
+          e.message || e,
+        );
+      }
+    }
+    const alwaysReload = alwaysReloadRe ? alwaysReloadRe.test(id) : false;
+
     /**
      * Creates a pool of renderers.
      * @param {number} ratio Pixel ratio
@@ -1890,9 +1922,20 @@ export const serve_rendered = {
       watermark: params.watermark || options.watermark,
       staticAttributionText:
         params.staticAttributionText || options.staticAttributionText,
+      alwaysReload,
+      // Kept only for force-reload styles so respondImage can rebuild a fresh
+      // renderer per request; left undefined otherwise to avoid retaining a
+      // style clone for every cached style.
+      styleJSON: alwaysReload ? styleJSON : undefined,
     };
     // eslint-disable-next-line security/detect-object-injection -- id is from config file style names
     repo[id] = repoobj;
+
+    if (alwaysReload) {
+      console.log(
+        `[always-reload] style "${id}" will render with a fresh renderer per request (no caching)`,
+      );
+    }
 
     for (const name of Object.keys(styleJSON.sources)) {
       let sourceType;
