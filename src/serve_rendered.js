@@ -1378,7 +1378,7 @@ export const serve_rendered = {
     });
     app.use(
       express.json({
-        limit: '5mb',
+        limit: '50mb',
         verify: (req, res, buf) => {
           try {
             secureParse(buf.toString());
